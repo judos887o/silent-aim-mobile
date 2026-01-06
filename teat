@@ -1,0 +1,221 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local Workspace = game:GetService("Workspace")
+local CoreGui = game:GetService("CoreGui")
+
+local LP = Players.LocalPlayer
+local Camera = Workspace.CurrentCamera
+local CachedMouse = LP:GetMouse()
+
+local Shared = getgenv().SchmecktHubMobile or {}
+getgenv().SchmecktHubMobile = Shared
+
+Shared.SilentAim = true
+Shared.SilentAimMethod = "MobileMethod"
+
+local key = "SilentAimMobile"
+
+-- Aufräumen alter Verbindungen
+Shared.Connections = Shared.Connections or {}
+if Shared.Connections[key] then
+    for _, conn in pairs(Shared.Connections[key]) do
+        pcall(function() conn:Disconnect() end)
+    end
+end
+Shared.Connections[key] = {}
+
+if Shared._MobileGUI then pcall(function() Shared._MobileGUI:Destroy() end) end
+
+-- Variablen
+local PREDICTION = 0.136
+local isLocked = false
+local targetPlr = nil
+local targetPart = nil
+local predictionPos = nil
+local IsGunEquipped = false
+
+-- GUI Erstellung
+local gui = Instance.new("ScreenGui")
+gui.Name = "MobileSilentAim"
+gui.ResetOnSpawn = false
+gui.Parent = CoreGui
+Shared._MobileGUI = gui
+
+-- Der Große Rote Button
+local mainButton = Instance.new("TextButton")
+mainButton.Name = "LockButton"
+mainButton.Parent = gui
+mainButton.Size = UDim2.new(0, 100, 0, 100)
+mainButton.Position = UDim2.new(0, 20, 0.5, -50) -- Links Mitte
+mainButton.BackgroundColor3 = Color3.fromRGB(150, 0, 0) -- Dunkelrot (Aus)
+mainButton.BorderSizePixel = 0
+mainButton.Text = "LOCK"
+mainButton.TextColor3 = Color3.new(1, 1, 1)
+-- Schriftart auf dünner (Gotham) geändert
+mainButton.Font = Enum.Font.Gotham 
+mainButton.TextSize = 18
+mainButton.ZIndex = 10
+
+local corner = Instance.new("UICorner", mainButton)
+corner.CornerRadius = UDim.new(0, 15)
+
+local stroke = Instance.new("UIStroke", mainButton)
+stroke.Thickness = 2 -- Etwas dünnerer Rand passend zur Schrift
+stroke.Color = Color3.new(1, 1, 1)
+
+-- Status Label
+local label = Instance.new("TextLabel")
+label.Size = UDim2.new(0, 200, 0, 40)
+label.Position = UDim2.new(0.5, -100, 0.1, 0)
+label.BackgroundTransparency = 1
+label.Text = "READY"
+-- Schriftart auf dünner (Gotham) geändert
+label.Font = Enum.Font.Gotham
+label.TextSize = 18
+label.TextColor3 = Color3.fromRGB(255, 255, 255)
+label.Parent = gui
+
+-- Target Marker
+local marker = Instance.new("Frame")
+marker.Size = UDim2.new(0, 12, 0, 12)
+marker.AnchorPoint = Vector2.new(0.5, 0.5)
+marker.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+marker.Visible = false
+marker.Parent = gui
+Instance.new("UICorner", marker).CornerRadius = UDim.new(1, 0)
+
+-- Hilfsfunktionen
+local function CheckGun()
+    local char = LP.Character
+    if not char then return false end
+    local tool = char:FindFirstChildOfClass("Tool")
+    return tool and tool:FindFirstChild("Handle") and not tool.Name:lower():find("wallet")
+end
+
+local function IsKnocked(char)
+    if not char then return true end
+    local bodyEffects = char:FindFirstChild("BodyEffects")
+    if bodyEffects and bodyEffects:FindFirstChild("K.O") and bodyEffects["K.O"].Value then return true end
+    local hum = char:FindFirstChild("Humanoid")
+    return hum and hum.Health < 2 or char:FindFirstChild("GRABBING_CONSTRAINT") ~= nil
+end
+
+local function Predict(hrp, part)
+    local vel = hrp.AssemblyLinearVelocity
+    if vel.Magnitude < 0.1 then return part.Position end
+    return part.Position + (vel * PREDICTION)
+end
+
+-- Zielerfassung für Mobile (Mitte des Bildschirms)
+local function getClosestToCenter()
+    local bestDist = math.huge
+    local bestTarget = nil
+    local bestPart = nil
+    local center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LP and plr.Character then
+            local char = plr.Character
+            local head = char:FindFirstChild("Head")
+            if head and not IsKnocked(char) then
+                local pos, onScreen = Camera:WorldToViewportPoint(head.Position)
+                if onScreen then
+                    local dist = (Vector2.new(pos.X, pos.Y) - center).Magnitude
+                    if dist < bestDist then
+                        bestDist = dist
+                        bestTarget = char
+                        bestPart = head
+                    end
+                end
+            end
+        end
+    end
+    return bestTarget, bestPart
+end
+
+local function unlock()
+    isLocked = false
+    targetPlr = nil
+    targetPart = nil
+    predictionPos = nil
+    label.Text = "READY"
+    label.TextColor3 = Color3.new(1, 1, 1)
+    mainButton.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
+    mainButton.Text = "LOCK"
+    marker.Visible = false
+end
+
+-- Button Klick Event
+mainButton.MouseButton1Click:Connect(function()
+    if isLocked then
+        unlock()
+    else
+        local t, p = getClosestToCenter()
+        if t and p then
+            isLocked = true
+            targetPlr = t
+            targetPart = p
+            label.Text = "LOCKED: " .. t.Name
+            label.TextColor3 = Color3.fromRGB(255, 50, 50)
+            mainButton.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+            mainButton.Text = "ACTIVE"
+        end
+    end
+end)
+
+-- Main Loop
+table.insert(Shared.Connections[key], RunService.RenderStepped:Connect(function()
+    IsGunEquipped = CheckGun()
+    
+    if isLocked and targetPlr and targetPlr.Parent then
+        local hrp = targetPlr:FindFirstChild("HumanoidRootPart")
+        if IsKnocked(targetPlr) or not hrp then
+            unlock()
+            return
+        end
+        
+        predictionPos = Predict(hrp, targetPart)
+        
+        local screenPos, onScreen = Camera:WorldToViewportPoint(targetPart.Position)
+        if onScreen and IsGunEquipped then
+            marker.Visible = true
+            marker.Position = UDim2.new(0, screenPos.X, 0, screenPos.Y)
+        else
+            marker.Visible = false
+        end
+    elseif isLocked then
+        unlock()
+    end
+end))
+
+-- Metatable Hooks
+local mt = getrawmetatable(game)
+local oldNc = mt.__namecall
+local oldIdx = mt.__index
+setreadonly(mt, false)
+
+mt.__namecall = newcclosure(function(self, ...)
+    local m = getnamecallmethod()
+    if IsGunEquipped and isLocked and predictionPos then
+        if m == "Raycast" and self == Workspace then
+            local a = {...}
+            return oldNc(self, a[1], (predictionPos - a[1]).Unit * a[2].Magnitude, unpack(a, 3))
+        end
+        if self == CachedMouse then
+            if m == "GetHit" then return CFrame.new(predictionPos) end
+            if m == "GetTarget" then return targetPart end
+        end
+    end
+    return oldNc(self, ...)
+end)
+
+mt.__index = newcclosure(function(self, k)
+    if IsGunEquipped and isLocked and predictionPos and self == CachedMouse then
+        if k == "Hit" then return CFrame.new(predictionPos) end
+        if k == "Target" then return targetPart end
+    end
+    return oldIdx(self, k)
+end)
+
+setreadonly(mt, true)
