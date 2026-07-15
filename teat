@@ -3,6 +3,7 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
+local Stats = game:GetService("Stats")
 
 local LP = Players.LocalPlayer
 local Camera = Workspace.CurrentCamera
@@ -52,41 +53,107 @@ local targetPart = nil
 local predictionPos = nil
 local IsGunEquipped = false
 
-local LastPositions = {}
-local LastTimes = {}
-local LastVelocities = {}
+----------------------------------------------------
+-- VERBESSERTES VELOCITY-SYSTEM (History-Buffer + EMA)
+-- Identisch mit der PC-Version für konsistente Ergebnisse
+----------------------------------------------------
+local HISTORY_SIZE = 8
+local MAX_PLAUSIBLE_SPEED = 110 -- studs/s
+
+local VelocityHistory = {}
 
 local function GetSmoothedVelocity(plr)
     local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
     if not root then return Vector3.zero end
-    local now = tick()
-    local id = plr.UserId
 
-    if LastPositions[id] and LastTimes[id] then
-        local dt = now - LastTimes[id]
-        if dt > 0 and dt < 0.5 then
-            local raw = (root.Position - LastPositions[id]) / dt
-            local old = LastVelocities[id] or raw
-            local smooth = old:Lerp(raw, 0.65)
-            LastVelocities[id] = smooth
-            LastPositions[id] = root.Position
-            LastTimes[id] = now
-            return smooth
+    local pid = plr.UserId
+    local now = tick()
+    local pos = root.Position
+
+    if not VelocityHistory[pid] then
+        VelocityHistory[pid] = { positions = {}, times = {}, lastSmooth = Vector3.zero }
+    end
+
+    local hist = VelocityHistory[pid]
+
+    table.insert(hist.positions, pos)
+    table.insert(hist.times, now)
+
+    while #hist.positions > HISTORY_SIZE do
+        table.remove(hist.positions, 1)
+        table.remove(hist.times, 1)
+    end
+
+    if #hist.positions < 2 then
+        return Vector3.zero
+    end
+
+    -- Velocity über gesamten Buffer (ältester → neuester Eintrag)
+    local oldPos = hist.positions[1]
+    local oldTime = hist.times[1]
+    local dt = now - oldTime
+
+    if dt < 0.001 then return hist.lastSmooth end
+
+    local rawVel = (pos - oldPos) / dt
+    local speed = rawVel.Magnitude
+
+    -- Plausibilitätsprüfung: Netzwerksprung / Teleport
+    if speed > MAX_PLAUSIBLE_SPEED then
+        -- Fallback: nur letzten Frame nutzen
+        local prevPos = hist.positions[#hist.positions - 1]
+        local prevTime = hist.times[#hist.times - 1]
+        local shortDt = now - prevTime
+
+        if shortDt > 0.001 then
+            local shortVel = (pos - prevPos) / shortDt
+            if shortVel.Magnitude <= MAX_PLAUSIBLE_SPEED then
+                local alpha = 0.35
+                local smoothed = hist.lastSmooth:Lerp(shortVel, alpha)
+                hist.lastSmooth = smoothed
+                return smoothed
+            end
+        end
+        -- Komplett ungültig → letzten bekannten Wert zurückgeben
+        return hist.lastSmooth
+    end
+
+    -- Normaler EMA: 35% neuer Wert, 65% letzter Smooth-Wert
+    local alpha = 0.35
+    local smoothed = hist.lastSmooth:Lerp(rawVel, alpha)
+    hist.lastSmooth = smoothed
+    return smoothed
+end
+
+-- History aufräumen für ausgetretene Spieler
+task.spawn(function()
+    while true do
+        task.wait(15)
+        local activeIds = {}
+        for _, p in ipairs(Players:GetPlayers()) do activeIds[p.UserId] = true end
+        for pid in pairs(VelocityHistory) do
+            if not activeIds[pid] then VelocityHistory[pid] = nil end
         end
     end
-    LastPositions[id] = root.Position
-    LastTimes[id] = now
-    LastVelocities[id] = root.Velocity
-    return root.Velocity
-end
+end)
 
+----------------------------------------------------
+-- ECHTER PING AUS STATS SERVICE
+----------------------------------------------------
 local function GetPing()
-    local ping = 0.08
-    local np = LP:FindFirstChild("NetworkPing")
-    if np then ping = np.Value or 0.08 end
-    return ping
+    local ok, val = pcall(function()
+        return Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+    -- ms → Sekunden, nur halber Ping (One-Way)
+    if ok and val and val > 0 then
+        return (val / 1000) * 0.5
+    end
+    return 0.04 -- Fallback: 40ms one-way
 end
 
+----------------------------------------------------
+-- VALIDIERUNG & HILFSFUNKTIONEN
+----------------------------------------------------
 local function IsPlayerValid(plr)
     return plr and plr.Character 
         and plr.Character:FindFirstChild("HumanoidRootPart") 
@@ -99,109 +166,124 @@ local function CheckGun()
     if not char then return false end
     local tool = char:FindFirstChildOfClass("Tool")
     if not tool then return false end
-    if tool:FindFirstChild("Handle") and not tool.Name:lower():find("wallet") and not tool.Name:lower():find("phone") then
-        return true
-    end
-    return false
+    local name = tool.Name:lower()
+    if not tool:FindFirstChild("Handle") then return false end
+    if name:find("wallet") or name:find("phone") or name:find("bat") then return false end
+    return true
 end
 
 local function IsVisible(part, parent)
     if not getgenv().Looten.Adjustment.Checks.Wall_Check then return true end
-    local char = LP.Character or LP.CharacterAdded:Wait()
+    local char = LP.Character
+    if not char then return false end
     local origin = Camera.CFrame.Position
     local params = RaycastParams.new()
     params.FilterDescendantsInstances = {char, Camera}
     params.FilterType = Enum.RaycastFilterType.Exclude
-    local res = Workspace:Raycast(origin, part.Position - origin, params)
+    local res = Workspace:Raycast(origin, (part.Position - origin), params)
     return not res or res.Instance:IsDescendantOf(parent)
 end
 
+-- Mobile: Nächster Körperteil zur BILDSCHIRMMITTE (nicht Mausposition!)
 local function GetClosestBodyPart(character)
-    local ClosestDistance = math.huge
-    local BodyPart = nil
-    local Center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
-    
-    if character then
-        for _, x in pairs(character:GetChildren()) do
-            if x:IsA("BasePart") and (x.Name == "Head" or x.Name == "HumanoidRootPart" or x.Name == "UpperTorso" or x.Name == "LowerTorso") then
-                local Position, OnScreen = Camera:WorldToViewportPoint(x.Position)
-                if OnScreen then
-                    local Distance = (Center - Vector2.new(Position.X, Position.Y)).Magnitude
-                    if Distance < ClosestDistance then
-                        ClosestDistance = Distance
-                        BodyPart = x
-                    end
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
+    local best, bestDist = nil, math.huge
+    local candidates = {"Head", "HumanoidRootPart", "UpperTorso", "LowerTorso"}
+
+    for _, name in ipairs(candidates) do
+        local p = character:FindFirstChild(name)
+        if p then
+            local s, on = Camera:WorldToViewportPoint(p.Position)
+            if on then
+                local d = (center - Vector2.new(s.X, s.Y)).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = p
                 end
             end
         end
     end
-    return BodyPart
+    return best
 end
 
+-- Mobile: Nächstes Ziel zur Bildschirmmitte (kein FOV-Radius nötig)
 local function GetBestTargetMobile()
-    local FoundTarget, Closest = nil, math.huge
-    local Center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
+    local best, bestDist = nil, math.huge
+    local center = Vector2.new(Camera.ViewportSize.X / 2, Camera.ViewportSize.Y / 2)
 
-    for _, v in pairs(Players:GetPlayers()) do
-        if v ~= LP and v.Character and v.Character:FindFirstChild("HumanoidRootPart") then
-            local char = v.Character
-            if getgenv().Looten.Adjustment.Checks.Knocked_Check then
-                local be = char:FindFirstChild("BodyEffects")
-                if be and be:FindFirstChild("K.O") and be["K.O"].Value then continue end
-                if char:FindFirstChild("GRABBING_CONSTRAINT") then continue end
-            end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p == LP or not p.Character then continue end
+        local c = p.Character
+        local hrp = c:FindFirstChild("HumanoidRootPart")
+        local hum = c:FindFirstChild("Humanoid")
+        if not hrp or not hum or hum.Health <= 0 then continue end
 
-            local AimPart = char.HumanoidRootPart
-            if IsVisible(AimPart, char) then
-                local Pos, OnScreen = Camera:WorldToViewportPoint(AimPart.Position)
-                if OnScreen then
-                    local Distance = (Center - Vector2.new(Pos.X, Pos.Y)).Magnitude
-                    if Distance < Closest then
-                        Closest = Distance
-                        FoundTarget = v
-                    end
+        if getgenv().Looten.Adjustment.Checks.Knocked_Check then
+            local be = c:FindFirstChild("BodyEffects")
+            if be and be:FindFirstChild("K.O") and be["K.O"].Value then continue end
+            if c:FindFirstChild("GRABBING_CONSTRAINT") then continue end
+        end
+
+        if IsVisible(hrp, c) then
+            local s, on = Camera:WorldToViewportPoint(hrp.Position)
+            if on then
+                local d = (center - Vector2.new(s.X, s.Y)).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = p
                 end
             end
         end
     end
-    return FoundTarget
+    return best
 end
 
+----------------------------------------------------
+-- PREDICTION-BERECHNUNG (BEREINIGT)
+----------------------------------------------------
 local function CalculatePrediction(target)
     if not IsPlayerValid(target) then return nil, nil end
     local char = target.Character
+
     local hitName = getgenv().Looten.Silent.HitPart.HitPart
     if getgenv().Looten.Silent.HitPart.NearestPoint then
         local nearest = GetClosestBodyPart(char)
         if nearest then hitName = nearest.Name end
     end
+
     local tPart = char:FindFirstChild(hitName)
     if not tPart then return nil, nil end
 
     local vel = GetSmoothedVelocity(target)
     local totalPred = getgenv().Looten.Silent.Prediction.Prediction + GetPing()
-    local finalPos = tPart.Position
 
-    local usePred = false
-    if getgenv().DD then
-        local mag = vel.Magnitude
-        local mov = char.Humanoid.MoveDirection.Magnitude
-        if mag > getgenv().DV or (mag < 1 and mov > 0.01) or (mag > 5 and mov < 0.01) then
-            usePred = true
+    -- Sicherheits-Clamp
+    totalPred = math.clamp(totalPred, 0.05, 0.45)
+
+    local basePos = tPart.Position
+    local finalPos = basePos
+    local yVel = vel.Y
+    local flatVel = Vector3.new(vel.X, 0, vel.Z)
+
+    if getgenv().Looten.Adjustment.Checks.NoGroundShots and yVel < getgenv().WAGA then
+        -- Stark fallend: Y dämpfen
+        finalPos = basePos + Vector3.new(vel.X, yVel * getgenv().AGV, vel.Z) * totalPred
+    elseif getgenv().DUG and yVel < getgenv().UD then
+        -- Sehr stark fallend: Y ignorieren
+        finalPos = basePos + flatVel * totalPred
+    else
+        -- Normal: volle Prediction
+        if getgenv().Looten.Silent.Prediction.Enabled then
+            finalPos = basePos + vel * totalPred
         end
-    end
-
-    if getgenv().Looten.Adjustment.Checks.NoGroundShots and vel.Y < getgenv().WAGA then
-        finalPos = tPart.Position + Vector3.new(vel.X, vel.Y * getgenv().AGV, vel.Z) * totalPred
-    elseif getgenv().DUG and vel.Y < getgenv().UD then
-        finalPos = tPart.Position + Vector3.new(vel.X, 0, vel.Z) * totalPred
-    elseif usePred or getgenv().Looten.Silent.Prediction.Enabled then
-        finalPos = tPart.Position + vel * totalPred
     end
 
     return finalPos, tPart
 end
 
+----------------------------------------------------
+-- GUI
+----------------------------------------------------
 local gui = Instance.new("ScreenGui")
 gui.Name = "MobileSilentAim"
 gui.ResetOnSpawn = false
@@ -250,6 +332,9 @@ marker.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
 marker.Visible = false
 Instance.new("UICorner", marker).CornerRadius = UDim.new(1, 0)
 
+----------------------------------------------------
+-- LOCK / UNLOCK
+----------------------------------------------------
 local function unlock()
     isLocked = false
     targetPlr = nil
@@ -270,7 +355,7 @@ mainButton.MouseButton1Click:Connect(function()
         if t then
             isLocked = true
             targetPlr = t
-            targetPart = t.Character.HumanoidRootPart
+            targetPart = t.Character and t.Character:FindFirstChild("HumanoidRootPart")
             label.Text = "LOCKED: " .. t.DisplayName
             label.TextColor3 = Color3.fromRGB(255, 50, 50)
             mainButton.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
@@ -279,28 +364,46 @@ mainButton.MouseButton1Click:Connect(function()
     end
 end)
 
-table.insert(Shared.Connections[key], RunService.Heartbeat:Connect(function()
-    if isLocked then
-        if not IsPlayerValid(targetPlr) then
-            task.wait(0.3)
-            if not IsPlayerValid(targetPlr) then
-                local newT = GetBestTargetMobile()
-                if newT then
-                    targetPlr = newT
-                    label.Text = "LOCKED: " .. newT.DisplayName
-                    label.TextColor3 = Color3.fromRGB(255, 50, 50)
-                else
-                    unlock()
-                end
-            end
+----------------------------------------------------
+-- HEARTBEAT: Kein task.wait() mehr - saubere Delta-Time Maschine
+----------------------------------------------------
+local targetLostTimer = 0
+table.insert(Shared.Connections[key], RunService.Heartbeat:Connect(function(dt)
+    if not isLocked then
+        targetLostTimer = 0
+        return
+    end
+
+    if IsPlayerValid(targetPlr) then
+        targetLostTimer = 0
+        return
+    end
+
+    targetLostTimer = targetLostTimer + dt
+
+    if targetLostTimer >= 0.3 then
+        targetLostTimer = 0
+        local newT = GetBestTargetMobile()
+        if newT then
+            targetPlr = newT
+            targetPart = newT.Character and newT.Character:FindFirstChild("HumanoidRootPart")
+            label.Text = "LOCKED: " .. newT.DisplayName
+            label.TextColor3 = Color3.fromRGB(255, 50, 50)
+        else
+            unlock()
         end
     end
 end))
 
+----------------------------------------------------
+-- RENDERSTEP: Marker + Prediction Update
+----------------------------------------------------
 table.insert(Shared.Connections[key], RunService.RenderStepped:Connect(function()
     if not Shared.SilentAim then
         gui.Enabled = false
-        return 
+        predictionPos = nil
+        marker.Visible = false
+        return
     end
     gui.Enabled = true
 
@@ -312,6 +415,7 @@ table.insert(Shared.Connections[key], RunService.RenderStepped:Connect(function(
         if pPos and pPart then
             predictionPos = pPos
             targetPart = pPart
+
             local screenPos, onScreen = Camera:WorldToViewportPoint(pPos)
             if onScreen and IsGunEquipped then
                 marker.Visible = true
@@ -320,16 +424,27 @@ table.insert(Shared.Connections[key], RunService.RenderStepped:Connect(function(
                 marker.Visible = false
             end
         else
+            predictionPos = nil
             marker.Visible = false
         end
     else
+        predictionPos = nil
         marker.Visible = false
     end
 end))
 
+----------------------------------------------------
+-- METAMETHOD HOOK
+----------------------------------------------------
 local oldIndex
 oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
-    if not checkcaller() and IsGunEquipped and isLocked and predictionPos and Shared.SilentAim and self == Mouse then
+    if not checkcaller() 
+        and IsGunEquipped 
+        and isLocked 
+        and predictionPos 
+        and Shared.SilentAim 
+        and self == Mouse 
+    then
         if key == "Hit" then
             return CFrame.new(predictionPos)
         elseif key == "Target" then
@@ -345,12 +460,24 @@ oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
     return oldIndex(self, key)
 end))
 
+----------------------------------------------------
+-- CLEANUP
+----------------------------------------------------
 getgenv().SchmecktHubMobile_Destroy = function()
     if Shared.Connections and Shared.Connections[key] then
         for _, conn in pairs(Shared.Connections[key]) do
             pcall(function() conn:Disconnect() end)
         end
+        Shared.Connections[key] = {}
     end
-    if Shared._MobileGUI then pcall(function() Shared._MobileGUI:Destroy() end) end
+    if Shared._MobileGUI then
+        pcall(function() Shared._MobileGUI:Destroy() end)
+        Shared._MobileGUI = nil
+    end
+    VelocityHistory = {}
+    predictionPos = nil
+    targetPlr = nil
+    targetPart = nil
+    isLocked = false
     Shared.SilentAim = false
 end
