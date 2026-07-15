@@ -3,21 +3,14 @@ local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 local Workspace = game:GetService("Workspace")
 local CoreGui = game:GetService("CoreGui")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
 
 local LP = Players.LocalPlayer
-local Client = LP
 local Camera = Workspace.CurrentCamera
-local CachedMouse = LP:GetMouse()
-
-local SharedPC = getgenv().SchmecktHubPC or {}
-getgenv().SchmecktHubPC = SharedPC
+local Mouse = LP:GetMouse()
 
 local Shared = getgenv().SchmecktHubMobile or {}
 getgenv().SchmecktHubMobile = Shared
-
 Shared.SilentAim = true
-Shared.SilentAimMethod = "MobileMethod"
 
 local key = "SilentAimMobile"
 
@@ -32,22 +25,16 @@ Shared.Connections[key] = {}
 if Shared._MobileGUI then pcall(function() Shared._MobileGUI:Destroy() end) end
 
 getgenv().Looten = {
-    ['Silent'] = {
+    Silent = {
         Normal = { Enabled = true, HitChance = 100 },
-        HitPart = { NearestPoint = true, HitPart = 'HumanoidRootPart' },
-        Prediction = {
-            Enabled = true,
-            Prediction = tonumber(SharedPC.SilentPrediction) or 0.135
-        },
+        HitPart = { NearestPoint = true, HitPart = "HumanoidRootPart" },
+        Prediction = { Enabled = true, Prediction = 0.149 },
     },
-    ['Adjustment'] = {
-        ['Checks'] = {
-            Resolver = true,
+    Adjustment = {
+        Checks = {
             Wall_Check = true,
-            Disable_Ground_Shots = true,
             Knocked_Check = true,
             NoGroundShots = true,
-            Crew_Check = false,
         },
     },
 }
@@ -58,7 +45,6 @@ getgenv().DD = true
 getgenv().DV = 86
 getgenv().DUG = true
 getgenv().UD = -30
-getgenv().DC = true
 
 local isLocked = false
 local targetPlr = nil
@@ -66,62 +52,46 @@ local targetPart = nil
 local predictionPos = nil
 local IsGunEquipped = false
 
-local gui = Instance.new("ScreenGui")
-gui.Name = "MobileSilentAim"
-gui.ResetOnSpawn = false
-gui.Parent = CoreGui
-Shared._MobileGUI = gui
+local LastPositions = {}
+local LastTimes = {}
+local LastVelocities = {}
 
-local mainButton = Instance.new("TextButton")
-mainButton.Name = "LockButton"
-mainButton.Parent = gui
-mainButton.Size = UDim2.new(0, 80, 0, 80)
-mainButton.Position = UDim2.new(0, 20, 0.5, -40)
-mainButton.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
-mainButton.BorderSizePixel = 0
-mainButton.Text = "LOCK"
-mainButton.TextColor3 = Color3.new(1, 1, 1)
-mainButton.Font = Enum.Font.GothamBold
-mainButton.TextSize = 16
-mainButton.ZIndex = 10
-Instance.new("UICorner", mainButton).CornerRadius = UDim.new(0, 15)
-Instance.new("UIStroke", mainButton).Thickness = 2
-mainButton.UIStroke.Color = Color3.new(1, 1, 1)
+local function GetSmoothedVelocity(plr)
+    local root = plr.Character and plr.Character:FindFirstChild("HumanoidRootPart")
+    if not root then return Vector3.zero end
+    local now = tick()
+    local id = plr.UserId
 
-local label = Instance.new("TextLabel")
-label.Size = UDim2.new(0, 220, 0, 24)
-label.Position = UDim2.new(0.5, -110, 0.1, 0)
-label.BackgroundTransparency = 1
-label.Text = "READY"
-label.Font = Enum.Font.GothamBold
-label.TextSize = 18
-label.TextColor3 = Color3.fromRGB(255, 255, 255)
-label.Parent = gui
+    if LastPositions[id] and LastTimes[id] then
+        local dt = now - LastTimes[id]
+        if dt > 0 and dt < 0.5 then
+            local raw = (root.Position - LastPositions[id]) / dt
+            local old = LastVelocities[id] or raw
+            local smooth = old:Lerp(raw, 0.65)
+            LastVelocities[id] = smooth
+            LastPositions[id] = root.Position
+            LastTimes[id] = now
+            return smooth
+        end
+    end
+    LastPositions[id] = root.Position
+    LastTimes[id] = now
+    LastVelocities[id] = root.Velocity
+    return root.Velocity
+end
 
-local predLabel = Instance.new("TextLabel")
-predLabel.Size = UDim2.new(0, 220, 0, 18)
-predLabel.Position = UDim2.new(0.5, -110, 0.1, 22)
-predLabel.BackgroundTransparency = 1
-predLabel.Font = Enum.Font.GothamBold
-predLabel.TextSize = 13
-predLabel.TextXAlignment = Enum.TextXAlignment.Left
-predLabel.TextColor3 = Color3.fromRGB(200, 160, 160)
-predLabel.Text = "Prediction: " .. tostring(getgenv().Looten.Silent.Prediction.Prediction)
-predLabel.Parent = gui
-
-local marker = Instance.new("Frame")
-marker.Size = UDim2.new(0, 12, 0, 12)
-marker.AnchorPoint = Vector2.new(0.5, 0.5)
-marker.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
-marker.Visible = false
-marker.Parent = gui
-Instance.new("UICorner", marker).CornerRadius = UDim.new(1, 0)
+local function GetPing()
+    local ping = 0.08
+    local np = LP:FindFirstChild("NetworkPing")
+    if np then ping = np.Value or 0.08 end
+    return ping
+end
 
 local function IsPlayerValid(plr)
-    if plr and plr.Character and plr.Character:FindFirstChild('HumanoidRootPart') and plr.Character:FindFirstChild('Humanoid') and plr.Character:FindFirstChild('Head') then
-        return true
-    end
-    return false
+    return plr and plr.Character 
+        and plr.Character:FindFirstChild("HumanoidRootPart") 
+        and plr.Character:FindFirstChild("Humanoid") 
+        and plr.Character:FindFirstChild("Head")
 end
 
 local function CheckGun()
@@ -135,27 +105,15 @@ local function CheckGun()
     return false
 end
 
-local function IsVisible(Part, PartDescendant)
+local function IsVisible(part, parent)
     if not getgenv().Looten.Adjustment.Checks.Wall_Check then return true end
-    
-    local Character = Client.Character or Client.CharacterAdded:Wait()
-    local Origin = Camera.CFrame.Position
-    local _, OnScreen = Camera:WorldToViewportPoint(Part.Position)
-
-    if OnScreen then
-        local raycastParams = RaycastParams.new()
-        raycastParams.FilterType = Enum.RaycastFilterType.Exclude
-        raycastParams.FilterDescendantsInstances = { Character, Camera }
-
-        local Result = Workspace:Raycast(Origin, Part.Position - Origin, raycastParams)
-
-        if Result then
-            local PartHit = Result.Instance
-            local Visible = (not PartHit or PartHit:IsDescendantOf(PartDescendant))
-            return Visible
-        end
-    end
-    return false
+    local char = LP.Character or LP.CharacterAdded:Wait()
+    local origin = Camera.CFrame.Position
+    local params = RaycastParams.new()
+    params.FilterDescendantsInstances = {char, Camera}
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local res = Workspace:Raycast(origin, part.Position - origin, params)
+    return not res or res.Instance:IsDescendantOf(parent)
 end
 
 local function GetClosestBodyPart(character)
@@ -165,7 +123,7 @@ local function GetClosestBodyPart(character)
     
     if character then
         for _, x in pairs(character:GetChildren()) do
-            if x:IsA("BasePart") then
+            if x:IsA("BasePart") and (x.Name == "Head" or x.Name == "HumanoidRootPart" or x.Name == "UpperTorso" or x.Name == "LowerTorso") then
                 local Position, OnScreen = Camera:WorldToViewportPoint(x.Position)
                 if OnScreen then
                     local Distance = (Center - Vector2.new(Position.X, Position.Y)).Magnitude
@@ -180,12 +138,12 @@ local function GetClosestBodyPart(character)
     return BodyPart
 end
 
-local function GetBestTargetMobileLooten()
+local function GetBestTargetMobile()
     local FoundTarget, Closest = nil, math.huge
     local Center = Vector2.new(Camera.ViewportSize.X/2, Camera.ViewportSize.Y/2)
 
     for _, v in pairs(Players:GetPlayers()) do
-        if v ~= Client and v.Character and v.Character:FindFirstChild('HumanoidRootPart') then
+        if v ~= LP and v.Character and v.Character:FindFirstChild("HumanoidRootPart") then
             local char = v.Character
             if getgenv().Looten.Adjustment.Checks.Knocked_Check then
                 local be = char:FindFirstChild("BodyEffects")
@@ -209,49 +167,88 @@ local function GetBestTargetMobileLooten()
     return FoundTarget
 end
 
-local function CalculatePredictionLooten(TargetPlayer)
-    if not IsPlayerValid(TargetPlayer) then return nil, nil end
-
-    getgenv().Looten.Silent.Prediction.Prediction =
-        tonumber(SharedPC.SilentPrediction) or
-        getgenv().Looten.Silent.Prediction.Prediction or 0.135
-    predLabel.Text = "Prediction: " .. tostring(getgenv().Looten.Silent.Prediction.Prediction)
-
-    local TargetChar = TargetPlayer.Character
-    local HitPartName = getgenv().Looten.Silent.HitPart.HitPart
-    
+local function CalculatePrediction(target)
+    if not IsPlayerValid(target) then return nil, nil end
+    local char = target.Character
+    local hitName = getgenv().Looten.Silent.HitPart.HitPart
     if getgenv().Looten.Silent.HitPart.NearestPoint then
-        local nearest = GetClosestBodyPart(TargetChar)
-        if nearest then HitPartName = nearest.Name end
+        local nearest = GetClosestBodyPart(char)
+        if nearest then hitName = nearest.Name end
     end
+    local tPart = char:FindFirstChild(hitName)
+    if not tPart then return nil, nil end
 
-    local TargetPart = TargetChar:FindFirstChild(HitPartName)
-    if not TargetPart then return nil, nil end
+    local vel = GetSmoothedVelocity(target)
+    local totalPred = getgenv().Looten.Silent.Prediction.Prediction + GetPing()
+    local finalPos = tPart.Position
 
-    local TargetCF = TargetPart.CFrame
-    local TargetVel = TargetChar.HumanoidRootPart.Velocity
-    local TargetMov = TargetChar.Humanoid.MoveDirection
-    local SilentPos = TargetCF.Position
-
-    local usePrediction = false
+    local usePred = false
     if getgenv().DD then
-        local mag = TargetVel.magnitude
-        if mag > getgenv().DV then usePrediction = true
-        elseif mag < 1 and TargetMov.magnitude > 0.01 then usePrediction = true
-        elseif mag > 5 and TargetMov.magnitude < 0.01 then usePrediction = true
+        local mag = vel.Magnitude
+        local mov = char.Humanoid.MoveDirection.Magnitude
+        if mag > getgenv().DV or (mag < 1 and mov > 0.01) or (mag > 5 and mov < 0.01) then
+            usePred = true
         end
     end
 
-    if getgenv().Looten.Adjustment.Checks.NoGroundShots and TargetVel.Y < getgenv().WAGA then
-        SilentPos = TargetCF.Position + (Vector3.new(TargetVel.X, (TargetVel.Y * getgenv().AGV), TargetVel.Z) * getgenv().Looten.Silent.Prediction.Prediction)
-    elseif getgenv().DUG and TargetVel.Y < getgenv().UD then
-        SilentPos = TargetCF.Position + (Vector3.new(TargetVel.X, 0, TargetVel.Z) * getgenv().Looten.Silent.Prediction.Prediction)
-    elseif usePrediction or getgenv().Looten.Silent.Prediction.Enabled then
-        SilentPos = TargetCF.Position + (TargetVel * getgenv().Looten.Silent.Prediction.Prediction)
+    if getgenv().Looten.Adjustment.Checks.NoGroundShots and vel.Y < getgenv().WAGA then
+        finalPos = tPart.Position + Vector3.new(vel.X, vel.Y * getgenv().AGV, vel.Z) * totalPred
+    elseif getgenv().DUG and vel.Y < getgenv().UD then
+        finalPos = tPart.Position + Vector3.new(vel.X, 0, vel.Z) * totalPred
+    elseif usePred or getgenv().Looten.Silent.Prediction.Enabled then
+        finalPos = tPart.Position + vel * totalPred
     end
 
-    return SilentPos, TargetPart
+    return finalPos, tPart
 end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "MobileSilentAim"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.Parent = CoreGui
+Shared._MobileGUI = gui
+
+local mainButton = Instance.new("TextButton", gui)
+mainButton.Name = "LockButton"
+mainButton.Size = UDim2.new(0, 80, 0, 80)
+mainButton.Position = UDim2.new(0, 20, 0.5, -40)
+mainButton.BackgroundColor3 = Color3.fromRGB(150, 0, 0)
+mainButton.BorderSizePixel = 0
+mainButton.Text = "LOCK"
+mainButton.TextColor3 = Color3.new(1, 1, 1)
+mainButton.Font = Enum.Font.GothamBold
+mainButton.TextSize = 16
+mainButton.ZIndex = 10
+Instance.new("UICorner", mainButton).CornerRadius = UDim.new(0, 15)
+local btnStroke = Instance.new("UIStroke", mainButton)
+btnStroke.Thickness = 2
+btnStroke.Color = Color3.new(1, 1, 1)
+
+local label = Instance.new("TextLabel", gui)
+label.Size = UDim2.new(0, 220, 0, 24)
+label.Position = UDim2.new(0.5, -110, 0.1, 0)
+label.BackgroundTransparency = 1
+label.Text = "READY"
+label.Font = Enum.Font.GothamBold
+label.TextSize = 18
+label.TextColor3 = Color3.fromRGB(255, 255, 255)
+
+local predLabel = Instance.new("TextLabel", gui)
+predLabel.Size = UDim2.new(0, 220, 0, 18)
+predLabel.Position = UDim2.new(0.5, -110, 0.1, 22)
+predLabel.BackgroundTransparency = 1
+predLabel.Font = Enum.Font.GothamBold
+predLabel.TextSize = 13
+predLabel.TextColor3 = Color3.fromRGB(200, 160, 160)
+predLabel.Text = "Prediction: " .. tostring(getgenv().Looten.Silent.Prediction.Prediction)
+
+local marker = Instance.new("Frame", gui)
+marker.Size = UDim2.new(0, 12, 0, 12)
+marker.AnchorPoint = Vector2.new(0.5, 0.5)
+marker.BackgroundColor3 = Color3.fromRGB(255, 0, 0)
+marker.Visible = false
+Instance.new("UICorner", marker).CornerRadius = UDim.new(1, 0)
 
 local function unlock()
     isLocked = false
@@ -269,7 +266,7 @@ mainButton.MouseButton1Click:Connect(function()
     if isLocked then
         unlock()
     else
-        local t = GetBestTargetMobileLooten()
+        local t = GetBestTargetMobile()
         if t then
             isLocked = true
             targetPlr = t
@@ -282,73 +279,78 @@ mainButton.MouseButton1Click:Connect(function()
     end
 end)
 
+table.insert(Shared.Connections[key], RunService.Heartbeat:Connect(function()
+    if isLocked then
+        if not IsPlayerValid(targetPlr) then
+            task.wait(0.3)
+            if not IsPlayerValid(targetPlr) then
+                local newT = GetBestTargetMobile()
+                if newT then
+                    targetPlr = newT
+                    label.Text = "LOCKED: " .. newT.DisplayName
+                    label.TextColor3 = Color3.fromRGB(255, 50, 50)
+                else
+                    unlock()
+                end
+            end
+        end
+    end
+end))
+
 table.insert(Shared.Connections[key], RunService.RenderStepped:Connect(function()
     if not Shared.SilentAim then
         gui.Enabled = false
         return 
     end
     gui.Enabled = true
-    
+
     IsGunEquipped = CheckGun()
-    
-    if isLocked and targetPlr and IsPlayerValid(targetPlr) then
-        local pPos, pPart = CalculatePredictionLooten(targetPlr)
-        
+    predLabel.Text = "Prediction: " .. tostring(getgenv().Looten.Silent.Prediction.Prediction)
+
+    if isLocked and IsPlayerValid(targetPlr) then
+        local pPos, pPart = CalculatePrediction(targetPlr)
         if pPos and pPart then
             predictionPos = pPos
             targetPart = pPart
-            
-            local screenPos, onScreen = Camera:WorldToViewportPoint(predictionPos)
+            local screenPos, onScreen = Camera:WorldToViewportPoint(pPos)
             if onScreen and IsGunEquipped then
                 marker.Visible = true
-                marker.Position = UDim2.new(0, screenPos.X, 0, screenPos.Y)
+                marker.Position = UDim2.fromOffset(screenPos.X, screenPos.Y)
             else
                 marker.Visible = false
             end
         else
-            unlock()
+            marker.Visible = false
         end
     else
-        if isLocked then unlock() end
         marker.Visible = false
     end
 end))
 
-local mt = getrawmetatable(game)
-local oldNc = mt.__namecall
-local oldIdx = mt.__index
-setreadonly(mt, false)
-
-mt.__namecall = newcclosure(function(self, ...)
-    local m = getnamecallmethod()
-    local args = {...}
-
-    if IsGunEquipped and isLocked and predictionPos then
-        if m == "Raycast" and self == Workspace then
-            if args[1] and args[2] then
-                return oldNc(self, args[1], (predictionPos - args[1]).Unit * 1000, unpack(args, 3))
-            end
-        end
-        
-        if self == CachedMouse then
-            if m == "GetHit" then return CFrame.new(predictionPos) end
-            if m == "GetTarget" then return targetPart end
+local oldIndex
+oldIndex = hookmetamethod(game, "__index", newcclosure(function(self, key)
+    if not checkcaller() and IsGunEquipped and isLocked and predictionPos and Shared.SilentAim and self == Mouse then
+        if key == "Hit" then
+            return CFrame.new(predictionPos)
+        elseif key == "Target" then
+            return targetPart
+        elseif key == "X" then
+            return predictionPos.X
+        elseif key == "Y" then
+            return predictionPos.Y
+        elseif key == "Z" then
+            return predictionPos.Z
         end
     end
-    return oldNc(self, ...)
-end)
+    return oldIndex(self, key)
+end))
 
-mt.__index = newcclosure(function(self, k)
-    if IsGunEquipped and isLocked and predictionPos then
-        if self == CachedMouse then
-            if k == "Hit" then return CFrame.new(predictionPos) end
-            if k == "Target" then return targetPart end
-            if k == "X" then return predictionPos.X end
-            if k == "Y" then return predictionPos.Y end
-            if k == "Z" then return predictionPos.Z end
+getgenv().SchmecktHubMobile_Destroy = function()
+    if Shared.Connections and Shared.Connections[key] then
+        for _, conn in pairs(Shared.Connections[key]) do
+            pcall(function() conn:Disconnect() end)
         end
     end
-    return oldIdx(self, k)
-end)
-
-setreadonly(mt, true)
+    if Shared._MobileGUI then pcall(function() Shared._MobileGUI:Destroy() end) end
+    Shared.SilentAim = false
+end
